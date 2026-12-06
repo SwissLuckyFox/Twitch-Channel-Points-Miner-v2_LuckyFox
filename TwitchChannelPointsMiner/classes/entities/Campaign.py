@@ -18,6 +18,7 @@ class Campaign(object):
         "dt_match",
         "drops",
         "channels",
+        "channel_names",
         "account_connected",
     ]
 
@@ -32,6 +33,16 @@ class Campaign(object):
             [channel["id"] for channel in allowed_channels]
             if allowed_channels and allow.get("isEnabled", True) is not False
             else []
+        )
+        # Channel id -> login, used to watch channel-bound badges that have no category.
+        self.channel_names = (
+            {
+                str(channel["id"]): channel.get("name")
+                for channel in allowed_channels
+                if channel.get("id") and channel.get("name")
+            }
+            if self.channels
+            else {}
         )
         self.in_inventory = False
         self_data = dict.get("self") or {}

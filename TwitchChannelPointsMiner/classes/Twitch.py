@@ -277,19 +277,35 @@ def _drop_key(drop):
     return drop.id
 
 
+def _has_badge_drop(streamer):
+    """True when the streamer carries a campaign drop that still earns a badge."""
+    return any(
+        not drop.is_claimed and "BADGE" in drop.benefit_types
+        for campaign in streamer.stream.campaigns
+        for drop in campaign.drops
+    )
+
+
 def _campaigns_from_badge(badge):
     """
     Campaign data for a running Stream Database watch badge, one per category.
+    Badges without a category (e.g. a global badge earned by watching one specific
+    channel) become a single campaign bound to those channels instead.
     Watching may start the real campaign in the inventory, which then takes over.
     """
-    if not badge.games or badge.start_at is None or badge.end_at is None:
+    if badge.start_at is None or badge.end_at is None:
+        return []
+    if not badge.games and not badge.channels:
         return []
     fmt = "%Y-%m-%dT%H:%M:%SZ"
     start, end = badge.start_at.strftime(fmt), badge.end_at.strftime(fmt)
     allow = [{"id": channel_id, "name": login} for channel_id, login in badge.channels]
+    # No category: the badge can only be earned on the listed channels.
+    games = badge.games or [{"id": None, "name": "Any category", "slug": None}]
     result = []
-    for game in badge.games:
-        campaign_id = f"{STREAMDB_PREFIX}{badge.set_id}:{game['id']}"
+    for game in games:
+        suffix = game["id"] if game["id"] is not None else "any"
+        campaign_id = f"{STREAMDB_PREFIX}{badge.set_id}:{suffix}"
         result.append(
             {
                 "id": campaign_id,
@@ -1110,15 +1126,13 @@ class Twitch(object):
                     elif prior == Priority.DROPS and len(streamers_watching) < 2:
                         # Drop progress is only earned on one channel at a time, so a
                         # single slot is enough; the other one keeps the normal routine.
+                        # Badges always come first, even on an external drop channel,
+                        # so a followed channel can only take the slot with a badge.
                         drop_indices = sorted(
                             streamers_index,
                             key=lambda index: (
+                                not _has_badge_drop(streamers[index]),
                                 streamers[index].drops_only,
-                                not any(
-                                    not drop.is_claimed and "BADGE" in drop.benefit_types
-                                    for campaign in streamers[index].stream.campaigns
-                                    for drop in campaign.drops
-                                ),
                             ),
                         )
                         for index in drop_indices:
@@ -2015,6 +2029,7 @@ class Twitch(object):
         """Campaigns for running badges not already represented by a Twitch campaign."""
         badge_titles = {badge.title.strip().lower() for badge in badges}
         covered_badges = set()
+        covered_titles = set()
         for data in campaigns_data:
             game = data.get("game")
             if not isinstance(game, dict) or not game.get("id"):
@@ -2031,13 +2046,20 @@ class Twitch(object):
                     covered_badges.update(
                         (str(game["id"]), title) for title in drop.badge_titles
                     )
+                    covered_titles.update(drop.badge_titles)
         now = time.time()
         result = []
         for badge in badges:
             if not badge.is_running():
                 continue
+            title = badge.title.strip().lower()
+            # A channel-bound badge has no category to match its Twitch campaign
+            # against, so the badge title alone decides whether it already exists.
+            if not badge.games and title in covered_titles:
+                continue
             for data in _campaigns_from_badge(badge):
-                if (str(data["game"]["id"]), badge.title.strip().lower()) in covered_badges:
+                game_id = data["game"].get("id")
+                if game_id is not None and (str(game_id), title) in covered_badges:
                     continue
                 first = first_offered.setdefault(data["id"], now)
                 if now - first > STREAMDB_FALLBACK_SECONDS:
@@ -2062,6 +2084,8 @@ class Twitch(object):
     ):
         """
         Check followed/configured channels first, then stop at one usable external channel.
+        While an unearned badge is known, an ordinary drop never ends the search: badge
+        categories and badge channels are checked until a badge campaign is found.
         skip(campaign) excludes campaigns handled elsewhere (Pokemon progression), so
         they neither count as usable nor end the search.
         """
@@ -2113,6 +2137,18 @@ class Twitch(object):
             )
             if slug:
                 search_games.setdefault(slug, game)
+        # Categories Stream Database lists for an unearned badge are probed first
+        # while a badge still has to be found.
+        badge_slugs = {
+            slug
+            for badge in badges
+            for slug in (
+                game.get("slug")
+                or _game_slug(game.get("displayName") or game.get("name"))
+                for game in badge.games
+            )
+            if slug
+        }
         known = {data.get("id"): data for data in known_campaigns}
         linked_by_game = {
             str(data["game"]["id"]): (data.get("self") or {}).get("isAccountConnected")
@@ -2123,6 +2159,7 @@ class Twitch(object):
         discovered = {}
         checked = set()
         categories = []
+        found_badge = {"value": False}
         badge_titles = {badge.title.strip().lower() for badge in badges} | set(
             known_badge_titles or ()
         )
@@ -2197,6 +2234,10 @@ class Twitch(object):
                         # check here ended the search for campaigns it later dropped.
                         continue
                     usable = True
+                    if any(
+                        "BADGE" in drop.benefit_types for drop in candidate.drops
+                    ):
+                        found_badge["value"] = True
                     if campaign_id in discovered:
                         discovered[campaign_id]["allow"]["channels"].append(
                             {"id": channel_id, "name": channels[channel_id]}
@@ -2205,25 +2246,59 @@ class Twitch(object):
                         discovered[campaign_id] = campaign
             return usable
 
-        if probe({cid: streamer.username for cid, streamer in preferred.items()}) or any(
+        followed_drops = any(
             streamer.drops_condition() for streamer in preferred.values()
+        )
+        usable = probe(
+            {cid: streamer.username for cid, streamer in preferred.items()}
+        )
+        # An unearned badge always wins, so an ordinary game-item drop on a followed
+        # channel must not end the search for it.
+        seeking_badge = bool(badges)
+        if seeking_badge and (
+            any(_has_badge_drop(streamer) for streamer in preferred.values())
+            or found_badge["value"]
         ):
             return list(discovered.values()), len(checked), categories
+        if not seeking_badge and (usable or followed_drops):
+            return list(discovered.values()), len(checked), categories
         # Keep a still-live external target rather than discovering replacements.
-        if any(s.drops_only and s.drops_condition() for s in streamers):
+        external = [s for s in streamers if s.drops_only and s.drops_condition()]
+        if external and not (
+            seeking_badge and not any(_has_badge_drop(s) for s in external)
+        ):
             return list(discovered.values()), len(checked), categories
         for channel_id, login in badge_channels.items():
             if not self.running:
                 break
-            if probe({channel_id: login}):
+            if probe({channel_id: login}) and found_badge["value"]:
                 return list(discovered.values()), len(checked), categories
-        for game in search_games.values():
-            if not self.running:
-                break
-            categories.append(game.get("displayName") or game.get("name"))
-            found = self.get_drops_enabled_channels(game, limit=DISCOVERY_PROBE_LIMIT)
-            if found and probe(dict(found), game):
-                break
+        badge_games = [
+            game for slug, game in search_games.items() if slug in badge_slugs
+        ]
+        other_games = [
+            game for slug, game in search_games.items() if slug not in badge_slugs
+        ]
+        for games_phase, badge_category in ((badge_games, True), (other_games, False)):
+            for game in games_phase:
+                if not self.running:
+                    break
+                categories.append(game.get("displayName") or game.get("name"))
+                found = self.get_drops_enabled_channels(
+                    game, limit=DISCOVERY_PROBE_LIMIT
+                )
+                if not found or not probe(dict(found), game):
+                    continue
+                if not seeking_badge or found_badge["value"]:
+                    return (
+                        list(discovered.values()),
+                        len(checked),
+                        sorted(filter(None, categories)),
+                    )
+                # Badge categories are exhausted, so fall back to the ordinary
+                # behaviour of stopping at the first usable category.
+                if not badge_category:
+                    return list(discovered.values()), len(checked), categories
         return list(discovered.values()), len(checked), sorted(filter(None, categories))
 
     def sync_campaigns(self, streamers, chunk_size=3):
@@ -2394,6 +2469,29 @@ class Twitch(object):
                     if campaign_id not in active_ids:
                         del directory_channels[campaign_id]
 
+                # Badges bound to specific channels have no category to search:
+                # watch the listed channel, even when it is not configured.
+                known_channels = {str(streamer.channel_id) for streamer in streamers}
+                for campaign in active_campaigns:
+                    if (
+                        not isinstance(campaign.game, dict)
+                        or campaign.game.get("id") is not None
+                        or not campaign.channels
+                    ):
+                        continue
+                    tracked = directory_channels.setdefault(campaign.id, set())
+                    for channel_id in campaign.channels:
+                        channel_id = str(channel_id)
+                        tracked.add(channel_id)
+                        if channel_id in known_channels:
+                            continue
+                        login = campaign.channel_names.get(channel_id)
+                        if login:
+                            self.__add_drop_streamer(
+                                streamers, discovered_streamers, channel_id, login
+                            )
+                            known_channels.add(channel_id)
+
                 # Allow-lists can hold hundreds of channels, so they are not all added
                 # and polled; live candidates come from the game directory instead.
                 needed_channels = {
@@ -2421,17 +2519,34 @@ class Twitch(object):
                         and streamer.is_online is True
                     ):
                         game_id = streamer.stream.game_id()
+                        channel_id = str(streamer.channel_id)
                         eligible_campaigns = [
                             campaign
                             for campaign in active_campaigns
-                            if game_id is not None
-                            and isinstance(campaign.game, dict)
-                            and campaign.game.get("id") == game_id
+                            if isinstance(campaign.game, dict)
                             and (
-                                campaign.id in streamer.stream.campaigns_ids
-                                or streamer.channel_id in campaign.channels
-                                or streamer.channel_id
-                                in directory_channels.get(campaign.id, ())
+                                # No category: only the badge's own channels count,
+                                # whatever the channel is streaming right now.
+                                (
+                                    campaign.game.get("id") is None
+                                    and channel_id
+                                    in {str(channel) for channel in campaign.channels}
+                                )
+                                or (
+                                    game_id is not None
+                                    and campaign.game.get("id") == game_id
+                                    and (
+                                        campaign.id
+                                        in streamer.stream.campaigns_ids
+                                        or channel_id
+                                        in {
+                                            str(channel)
+                                            for channel in campaign.channels
+                                        }
+                                        or channel_id
+                                        in directory_channels.get(campaign.id, ())
+                                    )
+                                )
                             )
                         ]
                         streamer.stream.campaigns = eligible_campaigns
@@ -2459,27 +2574,48 @@ class Twitch(object):
                     if streamer.is_online is True
                     for campaign in streamer.stream.campaigns
                 }
+                badge_ids = {
+                    campaign.id
+                    for campaign in active_campaigns
+                    if any(
+                        not drop.is_claimed and "BADGE" in drop.benefit_types
+                        for drop in campaign.drops
+                    )
+                }
+                covered_badge_ids = {
+                    campaign.id
+                    for streamer in streamers
+                    if streamer.is_online is True and _has_badge_drop(streamer)
+                    for campaign in streamer.stream.campaigns
+                }
                 followed_has_drop = any(
                     not streamer.drops_only and streamer.drops_condition()
                     for streamer in streamers
                 )
+                followed_has_badge = any(
+                    not streamer.drops_only and _has_badge_drop(streamer)
+                    for streamer in streamers
+                )
+                external_has_badge = any(
+                    streamer.drops_only
+                    and streamer.is_online is True
+                    and _has_badge_drop(streamer)
+                    for streamer in streamers
+                )
                 badge_available = any(
-                    "BADGE" in drop.benefit_types
+                    campaign.id in badge_ids
                     and time.time() - directory_checked.get(campaign.id, 0)
                     >= DIRECTORY_SEARCH_INTERVAL
                     for campaign in active_campaigns
-                    for drop in campaign.drops
                 )
-                external_has_badge = any(
-                    streamer.drops_condition()
-                    and any(
-                        "BADGE" in drop.benefit_types
-                        for campaign in streamer.stream.campaigns
-                        for drop in campaign.drops
-                    )
-                    for streamer in discovered_streamers.values()
-                )
-                if followed_has_drop or (badge_available and not external_has_badge):
+                # Badges are always farmed first: an external channel earning one is
+                # not released just because a followed channel has an ordinary drop.
+                badge_target = external_has_badge and not followed_has_badge
+                if (followed_has_drop and not badge_target) or (
+                    badge_available
+                    and not external_has_badge
+                    and not followed_has_badge
+                ):
                     directory_channels.clear()
                     for streamer in discovered_streamers.values():
                         streamer.stream.campaigns = []
@@ -2489,6 +2625,12 @@ class Twitch(object):
                         campaign.id
                         for streamer in streamers
                         if not streamer.drops_only and streamer.drops_condition()
+                        for campaign in streamer.stream.campaigns
+                    }
+                    covered_badge_ids = {
+                        campaign.id
+                        for streamer in streamers
+                        if streamer.is_online is True and _has_badge_drop(streamer)
                         for campaign in streamer.stream.campaigns
                     }
                 if report_live:
@@ -2501,6 +2643,21 @@ class Twitch(object):
                         ]
                         if live:
                             status = "live now: " + ", ".join(live)
+                        elif (
+                            isinstance(campaign.game, dict)
+                            and campaign.game.get("id") is None
+                            and campaign.channels
+                        ):
+                            status = (
+                                "waiting for "
+                                + ", ".join(
+                                    campaign.channel_names.get(
+                                        str(channel), str(channel)
+                                    )
+                                    for channel in campaign.channels
+                                )
+                                + " to go live"
+                            )
                         elif campaign.any_channel:
                             status = "none of your channels is live, searching the category"
                         else:
@@ -2514,11 +2671,16 @@ class Twitch(object):
                         )
                 # Only one channel can earn drop progress. Do not populate the
                 # streamer list with candidates for campaigns we cannot watch yet.
+                # An uncovered badge is still searched for while a followed channel
+                # only carries an ordinary drop.
                 for campaign in sorted(
                     active_campaigns,
                     key=lambda c: not any("BADGE" in d.benefit_types for d in c.drops),
                 ):
-                    if covered_ids:
+                    if covered_ids and (
+                        campaign.id not in badge_ids
+                        or campaign.id in covered_badge_ids
+                    ):
                         break
                     if (
                         campaign.id.startswith(PROGRESSION_PREFIX)

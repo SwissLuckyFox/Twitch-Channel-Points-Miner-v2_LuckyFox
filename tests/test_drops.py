@@ -1218,6 +1218,62 @@ class LazyDropSyncTests(unittest.TestCase):
         self.assertEqual(streamers[1].stream.campaigns, [])
 
 
+class ChannelBoundBadgeSyncTests(unittest.TestCase):
+    def test_channel_bound_badge_adds_its_channel_and_offers_the_drop(self):
+        badge = WatchBadge(
+            "clixmas", "Clixmas", 180,
+            [],
+            [("233300375", "clix")],
+            datetime.now() - timedelta(days=1), datetime.now() + timedelta(days=1),
+        )
+        streamers = []
+        twitch = Twitch.__new__(Twitch)
+        twitch.running = True
+        rounds = []
+
+        def check(streamer):
+            streamer.is_online = True
+            streamer.stream.game = {
+                "id": "33214", "name": "Fortnite", "displayName": "Fortnite"
+            }
+
+        def sleep(*args, **kwargs):
+            rounds.append([(s.username, s.drops_condition()) for s in streamers])
+            twitch.running = False
+
+        with patch.object(Settings, "logger", LoggerSettings(less=True)), patch.dict(
+            os.environ, {"POKEMON_AUTO_ROTATE": "false"}
+        ), patch.object(
+            Twitch, "_Twitch__get_stream_database_badges", return_value=([badge], None)
+        ), patch.object(
+            Twitch, "_Twitch__get_twitchdrops_games", return_value=([], None)
+        ), patch.object(
+            Twitch, "_Twitch__get_drops_dashboard", return_value=[]
+        ), patch.object(
+            Twitch, "_Twitch__get_inventory", return_value={}
+        ), patch.object(
+            Twitch, "_Twitch__discover_campaigns", return_value=([], 0, [])
+        ), patch.object(
+            Twitch, "_Twitch__sync_campaigns", side_effect=lambda campaigns: campaigns
+        ), patch.object(
+            Twitch, "get_owned_badges", return_value=(set(), set())
+        ), patch.object(
+            Twitch, "check_streamer_online", side_effect=check
+        ) as checks, patch.object(
+            Twitch, "_Twitch__chuncked_sleep", side_effect=sleep
+        ):
+            twitch.sync_campaigns(streamers)
+
+        self.assertEqual([s.username for s in streamers], ["clix"])
+        self.assertTrue(streamers[0].drops_only)
+        checks.assert_called_once_with(streamers[0])
+        self.assertEqual(
+            [campaign.id for campaign in streamers[0].stream.campaigns],
+            ["streamdb:clixmas:any"],
+        )
+        self.assertEqual(rounds[-1], [("clix", True)])
+
+
 class AvailableDropsCampaignTests(unittest.TestCase):
     def test_builds_campaign_restricted_to_the_channel_it_was_found_on(self):
         data = twitch_module._campaign_from_available_drops(
@@ -1285,6 +1341,56 @@ class BadgeFallbackTests(unittest.TestCase):
 
         self.assertEqual(
             len(twitch._Twitch__badge_fallback_campaigns([badge], [existing], {})), 1
+        )
+
+    def test_channel_bound_badge_without_category_becomes_its_own_campaign(self):
+        badge = WatchBadge(
+            "clixmas", "Clixmas", 180,
+            [],
+            [("233300375", "clix")],
+            datetime.now() - timedelta(days=1), datetime.now() + timedelta(days=1),
+        )
+        campaign = Campaign(twitch_module._campaigns_from_badge(badge)[0])
+        self.assertIsNone(campaign.game["id"])
+        self.assertEqual(campaign.channels, ["233300375"])
+        self.assertEqual(campaign.channel_names["233300375"], "clix")
+        self.assertTrue(campaign.dt_match)
+        self.assertEqual([drop.benefit for drop in campaign.drops], ["Clixmas"])
+        self.assertEqual(campaign.drops[0].benefit_types, ["BADGE"])
+
+    def test_channel_bound_badge_without_channels_is_ignored(self):
+        badge = WatchBadge(
+            "clixmas", "Clixmas", 180, [], [],
+            datetime.now() - timedelta(days=1), datetime.now() + timedelta(days=1),
+        )
+        self.assertEqual(twitch_module._campaigns_from_badge(badge), [])
+
+    def test_channel_bound_badge_is_offered_when_twitch_lists_no_campaign(self):
+        badge = WatchBadge(
+            "clixmas", "Clixmas", 180,
+            [],
+            [("233300375", "clix")],
+            datetime.now() - timedelta(days=1), datetime.now() + timedelta(days=1),
+        )
+        other = campaign_data([drop_data()])
+        twitch = object.__new__(Twitch)
+        fallback = twitch._Twitch__badge_fallback_campaigns([badge], [other], {})
+        self.assertEqual(len(fallback), 1)
+        self.assertIsNone(fallback[0]["game"]["id"])
+        self.assertEqual(fallback[0]["allow"]["channels"], [{"id": "233300375", "name": "clix"}])
+
+    def test_twitch_campaign_with_the_same_badge_title_suppresses_channel_bound_fallback(self):
+        badge = WatchBadge(
+            "clixmas", "Clixmas", 180,
+            [],
+            [("233300375", "clix")],
+            datetime.now() - timedelta(days=1), datetime.now() + timedelta(days=1),
+        )
+        existing = campaign_data([drop_data()])
+        existing["timeBasedDrops"][0]["benefitEdges"][0]["benefit"]["name"] = "Clixmas"
+        twitch = object.__new__(Twitch)
+        self.assertEqual(
+            twitch._Twitch__badge_fallback_campaigns([badge], [existing], {}), []
         )
 
     def test_fallback_searches_the_badges_own_category(self):
