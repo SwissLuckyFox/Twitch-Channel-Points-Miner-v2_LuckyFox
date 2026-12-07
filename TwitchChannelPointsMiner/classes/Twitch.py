@@ -69,8 +69,10 @@ ALLOW_LIST_SEARCH_LIMIT = 30
 # whether they offer a campaign. Many campaigns only run on partner channels, so the
 # top stream alone is not enough; still only the first matching channel is watched.
 DISCOVERY_PROBE_LIMIT = 20
-# Stream Database badges Twitch never confirms (no progress in the inventory) are
-# given up after this long, so the miner doesn't watch a category forever.
+# Category badges Stream Database lists that Twitch never confirms (no progress in
+# the inventory) are given up after this long, so the miner doesn't watch a category
+# forever. Badges bound to specific channels have no category and no Twitch progress
+# to confirm, so they are kept until their end date or until the badge is owned.
 STREAMDB_FALLBACK_SECONDS = 12 * 60 * 60
 STREAMDB_PREFIX = "streamdb:"
 # Video loading for drop progress (TwitchDropsMiner loads every ~20 seconds).
@@ -2030,6 +2032,10 @@ class Twitch(object):
         badge_titles = {badge.title.strip().lower() for badge in badges}
         covered_badges = set()
         covered_titles = set()
+        # Badge title -> channels its Twitch campaign is limited to. An empty set
+        # means the campaign accepts any channel.
+        covered_channels = {}
+        covered_any_channel = set()
         for data in campaigns_data:
             game = data.get("game")
             if not isinstance(game, dict) or not game.get("id"):
@@ -2041,12 +2047,16 @@ class Twitch(object):
                 continue
             if not campaign.dt_match:
                 continue
+            channels = {str(channel) for channel in campaign.channels}
             for drop in campaign.drops:
                 if drop.dt_match:
-                    covered_badges.update(
-                        (str(game["id"]), title) for title in drop.badge_titles
-                    )
-                    covered_titles.update(drop.badge_titles)
+                    for title in drop.badge_titles:
+                        covered_badges.add((str(game["id"]), title))
+                        covered_titles.add(title)
+                        if channels:
+                            covered_channels.setdefault(title, set()).update(channels)
+                        else:
+                            covered_any_channel.add(title)
         now = time.time()
         result = []
         for badge in badges:
@@ -2054,20 +2064,35 @@ class Twitch(object):
                 continue
             title = badge.title.strip().lower()
             # A channel-bound badge has no category to match its Twitch campaign
-            # against, so the badge title alone decides whether it already exists.
+            # against. Only a campaign covering the same channels replaces it.
             if not badge.games and title in covered_titles:
-                continue
+                badge_channels = {str(channel) for channel, _ in badge.channels}
+                if (
+                    title in covered_any_channel
+                    or badge_channels & covered_channels.get(title, set())
+                ):
+                    continue
             for data in _campaigns_from_badge(badge):
                 game_id = data["game"].get("id")
                 if game_id is not None and (str(game_id), title) in covered_badges:
                     continue
-                first = first_offered.setdefault(data["id"], now)
-                if now - first > STREAMDB_FALLBACK_SECONDS:
-                    logger.debug(
-                        f"Stream Database badge {badge.title} ({data['game']['name']}): "
-                        "Twitch never showed progress, giving up"
-                    )
-                    continue
+                # A channel-bound badge is only earned on its own channel, so it is
+                # kept until the badge ends or is owned. There is no Twitch progress
+                # to confirm it, and giving up early dropped badges like Clixmas
+                # before the channel ever went live.
+                if game_id is not None:
+                    first = first_offered.setdefault(data["id"], now)
+                    if now - first > STREAMDB_FALLBACK_SECONDS:
+                        # Announce once per badge; the scan repeats every 30 minutes.
+                        if not first_offered.get(("reported", data["id"])):
+                            first_offered[("reported", data["id"])] = True
+                            logger.info(
+                                f"Stream Database badge {badge.title} "
+                                f"({data['game']['name']}): Twitch never showed "
+                                "progress, giving up",
+                                extra={"emoji": ":mag:", "event": Events.DROP_SCAN},
+                            )
+                        continue
                 result.append(data)
         return result
 
@@ -2536,8 +2561,7 @@ class Twitch(object):
                                     game_id is not None
                                     and campaign.game.get("id") == game_id
                                     and (
-                                        campaign.id
-                                        in streamer.stream.campaigns_ids
+                                        campaign.id in streamer.stream.campaigns_ids
                                         or channel_id
                                         in {
                                             str(channel)
@@ -2684,6 +2708,12 @@ class Twitch(object):
                         break
                     if (
                         campaign.id.startswith(PROGRESSION_PREFIX)
+                        # Channel-bound badges already know their channel; their
+                        # category is unknown, so a directory search cannot help.
+                        or (
+                            isinstance(campaign.game, dict)
+                            and campaign.game.get("id") is None
+                        )
                         or campaign.id in covered_ids
                         or time.time() - directory_checked.get(campaign.id, 0)
                         < DIRECTORY_SEARCH_INTERVAL

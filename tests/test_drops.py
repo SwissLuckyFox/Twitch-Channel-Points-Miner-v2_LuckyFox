@@ -1393,6 +1393,47 @@ class BadgeFallbackTests(unittest.TestCase):
             twitch._Twitch__badge_fallback_campaigns([badge], [existing], {}), []
         )
 
+    def test_same_badge_title_on_other_channels_keeps_channel_bound_fallback(self):
+        badge = WatchBadge(
+            "clixmas", "Clixmas", 180,
+            [],
+            [("233300375", "clix")],
+            datetime.now() - timedelta(days=1), datetime.now() + timedelta(days=1),
+        )
+        existing = campaign_data([drop_data()], channels=[{"id": "99", "name": "other"}])
+        existing["timeBasedDrops"][0]["benefitEdges"][0]["benefit"]["name"] = "Clixmas"
+        twitch = object.__new__(Twitch)
+        fallback = twitch._Twitch__badge_fallback_campaigns([badge], [existing], {})
+        self.assertEqual([c["id"] for c in fallback], ["streamdb:clixmas:any"])
+
+    def test_channel_bound_badge_is_not_given_up_while_it_runs(self):
+        badge = WatchBadge(
+            "clixmas", "Clixmas", 180,
+            [],
+            [("233300375", "clix")],
+            datetime.now() - timedelta(days=1), datetime.now() + timedelta(days=1),
+        )
+        twitch = object.__new__(Twitch)
+        first_offered = {"streamdb:clixmas:any": time.time() - 5 * 24 * 60 * 60}
+        self.assertEqual(
+            [c["id"] for c in twitch._Twitch__badge_fallback_campaigns(
+                [badge], [], first_offered
+            )],
+            ["streamdb:clixmas:any"],
+        )
+
+    def test_category_badge_is_still_given_up_when_twitch_never_confirms_it(self):
+        badge = WatchBadge(
+            "diamond-chain", "Diamond Chain", 60,
+            [{"id": "1867279146", "name": "Grand Theft Auto VI", "slug": None}],
+            [], datetime.now() - timedelta(days=1), datetime.now() + timedelta(days=1),
+        )
+        twitch = object.__new__(Twitch)
+        first_offered = {"streamdb:diamond-chain:1867279146": time.time() - 13 * 3600}
+        self.assertEqual(
+            twitch._Twitch__badge_fallback_campaigns([badge], [], first_offered), []
+        )
+
     def test_fallback_searches_the_badges_own_category(self):
         badge = WatchBadge(
             "diamond-chain", "Diamond Chain", 60,
