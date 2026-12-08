@@ -1273,6 +1273,72 @@ class ChannelBoundBadgeSyncTests(unittest.TestCase):
         )
         self.assertEqual(rounds[-1], [("clix", True)])
 
+    def test_configured_channel_keeps_channel_bound_badge_when_twitch_game_differs(self):
+        badge = WatchBadge(
+            "clixmas", "Clixmas", 180,
+            [],
+            [("233300375", "clix")],
+            datetime.now() - timedelta(days=1), datetime.now() + timedelta(days=1),
+        )
+        # Twitch lists the Clixmas campaign bound to Fortnite, but clix is streaming
+        # "Just Chatting" right now. The channel-bound fallback must still be kept so
+        # the badge is farmed regardless of the game the channel is playing.
+        offered = available_drops_entry(campaign_id="real-clixmas", game_id="33214")
+        offered["name"] = "Clixmas"
+        offered["timeBasedDrops"][0]["name"] = "Clixmas"
+        benefit = offered["timeBasedDrops"][0]["benefitEdges"][0]["benefit"]
+        benefit["id"] = "clixmas-benefit"
+        benefit["name"] = "Clixmas"
+
+        clix = Streamer("clix", settings=StreamerSettings(claim_drops=True))
+        clix.channel_id = "233300375"
+        clix.is_online = True
+        clix.stream.game = {
+            "id": "509658", "name": "Just Chatting", "displayName": "Just Chatting"
+        }
+        streamers = [clix]
+        twitch = Twitch.__new__(Twitch)
+        twitch.running = True
+
+        def check(streamer):
+            streamer.is_online = True
+            streamer.stream.game = {
+                "id": "509658", "name": "Just Chatting", "displayName": "Just Chatting"
+            }
+
+        def sleep(*args, **kwargs):
+            twitch.running = False
+
+        with patch.object(Settings, "logger", LoggerSettings(less=True)), patch.dict(
+            os.environ, {"POKEMON_AUTO_ROTATE": "false"}
+        ), patch.object(
+            Twitch, "_Twitch__get_stream_database_badges", return_value=([badge], None)
+        ), patch.object(
+            Twitch, "_Twitch__get_twitchdrops_games", return_value=([], None)
+        ), patch.object(
+            Twitch, "_Twitch__get_drops_dashboard", return_value=[]
+        ), patch.object(
+            Twitch, "_Twitch__get_inventory", return_value={}
+        ), patch.object(
+            Twitch, "_Twitch__get_available_drop_campaigns",
+            return_value={clix.channel_id: [offered]},
+        ), patch.object(
+            Twitch, "_Twitch__sync_campaigns", side_effect=lambda campaigns: campaigns
+        ), patch.object(
+            Twitch, "get_owned_badges", return_value=(set(), set())
+        ), patch.object(
+            Twitch, "check_streamer_online", side_effect=check
+        ), patch.object(
+            Twitch, "_Twitch__chuncked_sleep", side_effect=sleep
+        ):
+            twitch.sync_campaigns(streamers)
+
+        self.assertEqual(
+            [campaign.id for campaign in clix.stream.campaigns],
+            ["streamdb:clixmas:any"],
+        )
+        self.assertTrue(clix.drops_condition())
+
 
 class AvailableDropsCampaignTests(unittest.TestCase):
     def test_builds_campaign_restricted_to_the_channel_it_was_found_on(self):
@@ -1379,7 +1445,10 @@ class BadgeFallbackTests(unittest.TestCase):
         self.assertIsNone(fallback[0]["game"]["id"])
         self.assertEqual(fallback[0]["allow"]["channels"], [{"id": "233300375", "name": "clix"}])
 
-    def test_twitch_campaign_with_the_same_badge_title_suppresses_channel_bound_fallback(self):
+    def test_game_bound_twitch_campaign_does_not_suppress_channel_bound_fallback(self):
+        # A game-bound Twitch campaign (e.g. "watch Fortnite") does not cover a
+        # channel-bound badge ("watch clix regardless of game"), so the fallback
+        # must stay so the badge is still farmed while the channel plays another game.
         badge = WatchBadge(
             "clixmas", "Clixmas", 180,
             [],
@@ -1390,7 +1459,13 @@ class BadgeFallbackTests(unittest.TestCase):
         existing["timeBasedDrops"][0]["benefitEdges"][0]["benefit"]["name"] = "Clixmas"
         twitch = object.__new__(Twitch)
         self.assertEqual(
-            twitch._Twitch__badge_fallback_campaigns([badge], [existing], {}), []
+            [
+                c["id"]
+                for c in twitch._Twitch__badge_fallback_campaigns(
+                    [badge], [existing], {}
+                )
+            ],
+            ["streamdb:clixmas:any"],
         )
 
     def test_same_badge_title_on_other_channels_keeps_channel_bound_fallback(self):

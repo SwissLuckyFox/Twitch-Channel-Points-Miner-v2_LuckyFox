@@ -2030,12 +2030,8 @@ class Twitch(object):
     def __badge_fallback_campaigns(self, badges, campaigns_data, first_offered):
         """Campaigns for running badges not already represented by a Twitch campaign."""
         badge_titles = {badge.title.strip().lower() for badge in badges}
+        # (game id, badge title) pairs already represented by a Twitch campaign.
         covered_badges = set()
-        covered_titles = set()
-        # Badge title -> channels its Twitch campaign is limited to. An empty set
-        # means the campaign accepts any channel.
-        covered_channels = {}
-        covered_any_channel = set()
         for data in campaigns_data:
             game = data.get("game")
             if not isinstance(game, dict) or not game.get("id"):
@@ -2047,31 +2043,17 @@ class Twitch(object):
                 continue
             if not campaign.dt_match:
                 continue
-            channels = {str(channel) for channel in campaign.channels}
             for drop in campaign.drops:
                 if drop.dt_match:
-                    for title in drop.badge_titles:
-                        covered_badges.add((str(game["id"]), title))
-                        covered_titles.add(title)
-                        if channels:
-                            covered_channels.setdefault(title, set()).update(channels)
-                        else:
-                            covered_any_channel.add(title)
+                    covered_badges.update(
+                        (str(game["id"]), title) for title in drop.badge_titles
+                    )
         now = time.time()
         result = []
         for badge in badges:
             if not badge.is_running():
                 continue
             title = badge.title.strip().lower()
-            # A channel-bound badge has no category to match its Twitch campaign
-            # against. Only a campaign covering the same channels replaces it.
-            if not badge.games and title in covered_titles:
-                badge_channels = {str(channel) for channel, _ in badge.channels}
-                if (
-                    title in covered_any_channel
-                    or badge_channels & covered_channels.get(title, set())
-                ):
-                    continue
             for data in _campaigns_from_badge(badge):
                 game_id = data["game"].get("id")
                 if game_id is not None and (str(game_id), title) in covered_badges:
