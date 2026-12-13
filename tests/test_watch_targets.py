@@ -96,6 +96,7 @@ class StreakWatchLoopTests(unittest.TestCase):
                 after_request()
 
         response = response if response is not None else Mock(status_code=204)
+        responses = response if isinstance(response, list) else [response]
         with patch.object(
             Twitch, "check_streamer_online"
         ), patch.object(
@@ -110,7 +111,7 @@ class StreakWatchLoopTests(unittest.TestCase):
             Streamer, "__str__", lambda self: self.username
         ), patch(
             "TwitchChannelPointsMiner.classes.Twitch.requests.post",
-            side_effect=[response],
+            side_effect=responses,
         ):
             twitch.send_minute_watched_events(streamers, priority)
         self.assertEqual(len(targets), 1)
@@ -280,6 +281,32 @@ class StreakWatchLoopTests(unittest.TestCase):
         self.assertEqual(
             self.run_iteration([external, own], [Priority.DROPS]),
             {"own": (own, WATCH_REASONS[Priority.DROPS])},
+        )
+
+    def test_drop_slot_prefers_a_channel_that_also_needs_a_streak(self):
+        from test_drops import campaign_data, drop_data
+
+        drop_only, streak_drop, streak_only = (
+            online("drop_only"),
+            online("streak_drop"),
+            online("streak_only"),
+        )
+        for streamer in (drop_only, streak_drop):
+            streamer.stream.campaigns = [Campaign(campaign_data([drop_data()]))]
+        for streamer in (drop_only, streak_drop, streak_only):
+            streamer.settings.watch_streak = True
+        # The plain drop channel already earned its streak on this stream.
+        drop_only.stream.watch_streak_missing = False
+        self.assertEqual(
+            self.run_iteration(
+                [drop_only, streak_drop, streak_only],
+                [Priority.DROPS, Priority.STREAK],
+                response=[Mock(status_code=204), Mock(status_code=204)],
+            ),
+            {
+                "streak_drop": (streak_drop, WATCH_REASONS[Priority.DROPS]),
+                "streak_only": (streak_only, WATCH_REASONS[Priority.STREAK]),
+            },
         )
 
     def test_deselected_channel_does_not_count_gap(self):

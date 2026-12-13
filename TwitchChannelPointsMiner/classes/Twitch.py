@@ -288,6 +288,15 @@ def _has_badge_drop(streamer):
     )
 
 
+def _streak_pending(streamer):
+    """True when this channel still needs a watch streak on the current stream."""
+    return (
+        streamer.settings.watch_streak is True
+        and streamer.stream.watch_streak_missing is True
+        and streamer.stream.minute_watched < WATCH_STREAK_MINUTES
+    )
+
+
 def _campaigns_from_badge(badge):
     """
     Campaign data for a running Stream Database watch badge, one per category.
@@ -1113,10 +1122,7 @@ class Twitch(object):
                         for index in streak_indices:
                             if (
                                 index not in streamers_watching
-                                and streamers[index].settings.watch_streak is True
-                                and streamers[index].stream.watch_streak_missing is True
-                                and streamers[index].stream.minute_watched
-                                < WATCH_STREAK_MINUTES
+                                and _streak_pending(streamers[index])
                             ):
                                 streamers_watching.append(index)
                                 reasons.setdefault(
@@ -1130,11 +1136,14 @@ class Twitch(object):
                         # single slot is enough; the other one keeps the normal routine.
                         # Badges always come first, even on an external drop channel,
                         # so a followed channel can only take the slot with a badge.
+                        # Among equally good drop channels, prefer one that still
+                        # needs a watch streak so this slot clears both goals.
                         drop_indices = sorted(
                             streamers_index,
                             key=lambda index: (
                                 not _has_badge_drop(streamers[index]),
                                 streamers[index].drops_only,
+                                not _streak_pending(streamers[index]),
                             ),
                         )
                         for index in drop_indices:
